@@ -1,6 +1,3 @@
-[![SeatSync CI](https://github.com/afsalcricket-a11y/SeatSync/actions/workflows/ci.yml/badge.svg)](https://github.com/afsalcricket-a11y/SeatSync/actions/workflows/ci.yml)
-
-
 <div align="center">
 
 # 🎟️ SeatSync
@@ -23,10 +20,10 @@
 In high-demand ticket sales (such as IPL finals or concerts), multiple users frequently click the exact same seat within milliseconds. Without strict concurrency control, standard APIs either overwrite bookings or charge multiple users for one seat.
 
 **SeatSync** solves this end-to-end:
-* **Instant Visual Sync:** When User A selects a seat, every connected browser immediately sees that seat turn **Locked (Yellow)** via **ASP.NET Core SignalR**—no page refresh required.
-* **Race-Condition Guard (`409 Conflict`):** If User B sends a simultaneous lock or booking request for the same seat, the backend rejects the collision with an explicit `409 Conflict` response.
-* **Idempotent Wallet Payments:** Confirming a booking atomically deducts ticket cost from the user's wallet, records a `WalletTransaction`, transitions the seat to **Booked (Red)** across all clients, and prevents duplicate charges on network retries.
-* **Automated Concurrency Verification:** Backed by **xUnit** integration tests simulating parallel multi-user booking requests against the exact same seat.
+- **Instant Visual Sync:** When User A selects a seat, every connected browser immediately sees that seat turn **Locked (Yellow)** via **ASP.NET Core SignalR**—no page refresh required.
+- **Race-Condition Guard (`409 Conflict`):** If User B sends a simultaneous lock or booking request for the same seat, the backend rejects the collision with an explicit `409 Conflict` response.
+- **Idempotent Wallet Payments:** Confirming a booking atomically deducts ticket cost from the user's wallet, records a `WalletTransaction`, transitions the seat to **Booked (Red)** across all clients, and prevents duplicate charges on network retries.
+- **Automated Concurrency Verification:** Backed by **xUnit** integration tests verifying multi-user lock conflicts, stale `RowVersion` collisions, idempotency, and database-level uniqueness against the exact same seat.
 
 ---
 
@@ -46,3 +43,40 @@ In high-demand ticket sales (such as IPL finals or concerts), multiple users fre
                                                              │  Events • Seats • Bookings  │
                                                              │    Users • Wallets • Txns   │
                                                              └─────────────────────────────┘
+```
+
+---
+
+## 🛡️ Double-Booking Prevention & Concurrency Guarantees
+
+SeatSync protects seat reservations across three layers:
+
+1. **Temporary Seat Locking & Expiry (`BookingService.LockSeatAsync`)** — Locks a seat for 5 minutes for a single user, auto-releases expired or null-expiry locks, and returns `409 Conflict` if the seat is already booked or held by another user.
+2. **Optimistic Concurrency & Idempotency (`AppDbContext` + `ConfirmBookingAsync`)** — Configures `RowVersion` as an EF Core concurrency token on both `Seat` and `Wallet`, wraps wallet debit + `WalletTransaction` logging + `Booking` creation in an ACID transaction, scopes `IdempotencyKey` to the user and seat so retries do not double-charge or leak across users, and handles `DbUpdateConcurrencyException` / `DbUpdateException` races cleanly with `200` (valid retry) or `409 Conflict`.
+3. **Database-Level Unique Constraint (SQLite)** — Enforces a filtered unique index on `Bookings.SeatId` where `"Status" = 'Confirmed'` so two confirmed bookings cannot exist for the same seat even under requests with different idempotency keys.
+
+---
+
+## 🧪 Automated Test Suite (`SeatSync.Tests`)
+
+7 passing xUnit tests (`net10.0`, in-memory SQLite) in `SeatSync.Tests/BookingConcurrencyTest.cs`:
+- Rejects locking a seat already held by another user (`409 Conflict`)
+- Rolls back wallet deduction on insufficient balance (`400 Bad Request`)
+- Handles duplicate `IdempotencyKey` retries without double charging (`200 OK`)
+- Auto-releases locks with a `null` expiry timestamp so another user can lock the seat
+- Blocks reusing another user's `IdempotencyKey` (`409 Conflict`)
+- Detects stale `RowVersion` concurrent lock updates (`409 Conflict`)
+- Enforces the SQLite unique index against a second `Confirmed` booking on the same seat
+
+---
+
+## 📸 Screenshots
+
+### Passing Unit & Concurrency Tests (`dotnet test`)
+![7 passing xUnit tests in SeatSync.Tests](docs/screenshots/dotnet-test-pass.png)
+
+### User A Locks Seat A1 (`200 OK` — Scalar API)
+![200 OK response locking Seat A1](docs/screenshots/scalar-200-lock.png)
+
+### User B Blocked on Duplicate Seat Lock (`409 Conflict` — Scalar API)
+![409 Conflict response on duplicate seat lock](docs/screenshots/scalar-409-conflict.png)
