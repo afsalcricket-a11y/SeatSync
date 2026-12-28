@@ -27,8 +27,8 @@ public class BookingService
         if (seat == null)
             return new ServiceResult<SeatDto>(false, 404, "Seat not found.");
 
-        // Release expired lock automatically
-        if (seat.Status == "Locked" && seat.LockExpiresAt <= DateTime.UtcNow)
+        // Release expired lock automatically (also handles null LockExpiresAt)
+        if (seat.Status == "Locked" && (!seat.LockExpiresAt.HasValue || seat.LockExpiresAt <= DateTime.UtcNow))
         {
             seat.Status = "Available";
             seat.LockedByUserId = null;
@@ -67,10 +67,18 @@ public class BookingService
         if (string.IsNullOrWhiteSpace(idempotencyKey))
             return new ServiceResult<Booking>(false, 400, "IdempotencyKey is required.");
 
-        // 1. Idempotency check: prevent double charging on retries
-        var existing = await _db.Bookings.FirstOrDefaultAsync(b => b.IdempotencyKey == idempotencyKey);
+        // 1. Idempotency check: prevent double charging on retries and block cross-user key reuse
+        var existing = await _db.Bookings
+            .AsNoTracking()
+            .FirstOrDefaultAsync(b => b.IdempotencyKey == idempotencyKey);
+
         if (existing != null)
+        {
+            if (existing.UserId != userId || existing.SeatId != seatId)
+                return new ServiceResult<Booking>(false, 409, "IdempotencyKey is already used for a different booking.");
+
             return new ServiceResult<Booking>(true, 200, "Duplicate request handled idempotently.", existing);
+        }
 
         // 2. ACID Transaction wrapping wallet deduction + seat booking
         await using var tx = await _db.Database.BeginTransactionAsync();
@@ -80,7 +88,7 @@ public class BookingService
             if (seat == null)
                 return new ServiceResult<Booking>(false, 404, "Seat not found.");
 
-            if (seat.Status != "Locked" || seat.LockedByUserId != userId || seat.LockExpiresAt <= DateTime.UtcNow)
+            if (seat.Status != "Locked" || seat.LockedByUserId != userId || !seat.LockExpiresAt.HasValue || seat.LockExpiresAt <= DateTime.UtcNow)
                 return new ServiceResult<Booking>(false, 409, "Seat lock expired or not held by you.");
 
             var wallet = await _db.Wallets.FirstOrDefaultAsync(w => w.UserId == userId);
@@ -126,10 +134,23 @@ public class BookingService
             await tx.RollbackAsync();
             return new ServiceResult<Booking>(false, 409, "Concurrency conflict during payment. Transaction rolled back.");
         }
-        catch (Exception ex)
+        catch (DbUpdateException)
         {
             await tx.RollbackAsync();
-            return new ServiceResult<Booking>(false, 500, $"Booking failed and rolled back: {ex.Message}");
+
+            var retryMatch = await _db.Bookings
+                .AsNoTracking()
+                .FirstOrDefaultAsync(b => b.IdempotencyKey == idempotencyKey);
+
+            if (retryMatch != null && retryMatch.UserId == userId && retryMatch.SeatId == seatId)
+                return new ServiceResult<Booking>(true, 200, "Duplicate request handled idempotently.", retryMatch);
+
+            return new ServiceResult<Booking>(false, 409, "Conflict: seat booking or idempotency key was already processed.");
+        }
+        catch (Exception)
+        {
+            await tx.RollbackAsync();
+            return new ServiceResult<Booking>(false, 500, "Booking failed and rolled back due to an unexpected error.");
         }
     }
 }
